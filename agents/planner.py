@@ -6,6 +6,7 @@ from agents.db import query_df
 
 _cache = None
 _bus_routes = set()
+_coords = {}
 
 INCLUDE_BUS = True        # False = subway only (to reproduce the old evals)
 
@@ -15,6 +16,7 @@ DWELL_MIN = 0.5           # time stopped at each stop
 TRANSFER_MIN = 5.0        # walking + waiting when changing lines
 WALK_KM = 0.2             # max walk between a bus stop and another stop
 WALK_KM_PER_MIN = 0.07    # ~4 km/h, a cautious wheelchair pace
+ACCESS_KM = 0.4           # max walk from a start/end point (coordinates) to a stop
 
 # Red Line data lists both branches as one chain; these consecutive pairs are fake links
 RED_FAKE_LINKS = [{"place-asmnl", "place-nqncy"}, {"place-brntn", "place-shmnl"}]
@@ -40,7 +42,7 @@ def rail_stations(lines_at):
 
 
 def build_graph(conn):
-    global _bus_routes
+    global _bus_routes, _coords
     types = "(0, 1, 3)" if INCLUDE_BUS else "(0, 1)"
     stops = query_df(conn, f"""
         SELECT rs.ROUTE_ID, rs.STOP_SEQUENCE, rs.STATION_ID, rs.STATION_NAME, r.ROUTE_TYPE
@@ -57,6 +59,7 @@ def build_graph(conn):
     accessible = dict(zip(stations["STATION_ID"], stations[wc_col].astype(str) == "1"))
     coords = {r.STATION_ID: (float(r.LATITUDE), float(r.LONGITUDE))
               for r in stations.itertuples() if r.LATITUDE is not None}
+    _coords = coords
     names = dict(zip(stops["STATION_ID"], stops["STATION_NAME"]))
 
     G = nx.Graph()
@@ -127,20 +130,43 @@ def _remove_transfers(graph, station, lines_at):
                 graph.remove_edge(node, nb)
 
 
-def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=None):
+def _resolve(endpoint, lookup, accessible, lines_at, label):
+    """Turn a station name or a (lat, lon) pair into a list of ((stop, line), walk_minutes)."""
+    if isinstance(endpoint, str):
+        sid = lookup.get(endpoint.lower())
+        if not sid:
+            return None, "Station name not found"
+        if not accessible.get(sid):
+            return None, f"{endpoint} is not wheelchair accessible"
+        return [((sid, line), 0.0) for line in lines_at[sid]], None
+
+    point = (float(endpoint[0]), float(endpoint[1]))
+    edges = []
+    for s, lines in lines_at.items():
+        if s in _coords and accessible.get(s):
+            d = _km(point, _coords[s])
+            if d <= ACCESS_KM:
+                edges += [((s, line), d / WALK_KM_PER_MIN) for line in lines]
+    if not edges:
+        return None, f"No wheelchair-accessible stop within {int(ACCESS_KM * 1000)} m of your {label}"
+    return edges, None
+
+
+def planner_agent(conn, origin, dest, avoid=None, transfer_penalty=None):
+    """origin and dest can each be a subway station name or a (lat, lon) pair."""
     global _cache
     if _cache is None:
         _cache = build_graph(conn)
     G, names, accessible, lines_at = _cache
 
     lookup = {names[sid].lower(): sid for sid in rail_stations(lines_at)}
-    origin, dest = lookup.get(origin_name.lower()), lookup.get(dest_name.lower())
-    if not origin or not dest:
-        return {"ok": False, "reason": "Station name not found"}
-    if not accessible.get(origin):
-        return {"ok": False, "reason": f"{origin_name} is not wheelchair accessible"}
-    if not accessible.get(dest):
-        return {"ok": False, "reason": f"{dest_name} is not wheelchair accessible"}
+    start, err = _resolve(origin, lookup, accessible, lines_at, "start")
+    if err:
+        return {"ok": False, "reason": err}
+    end, err = _resolve(dest, lookup, accessible, lines_at, "destination")
+    if err:
+        return {"ok": False, "reason": err}
+    endpoint_ids = {n[0] for n, _ in start} | {n[0] for n, _ in end}
 
     graph = G.copy()
 
@@ -151,14 +177,14 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
 
     # Avoided stations can't be used to transfer, but vehicles pass through
     for s in (avoid or []):
-        if s not in (origin, dest):
+        if s not in endpoint_ids:
             _remove_transfers(graph, s, lines_at)
 
-    # Virtual start/end nodes so the rider can board/exit on any line there
-    for line in lines_at[origin]:
-        graph.add_edge("START", (origin, line), minutes=0)
-    for line in lines_at[dest]:
-        graph.add_edge((dest, line), "END", minutes=0)
+    # Virtual start/end nodes: board/exit on any line at the chosen stop(s)
+    for node, m in start:
+        graph.add_edge("START", node, kind="access", minutes=m)
+    for node, m in end:
+        graph.add_edge(node, "END", kind="access", minutes=m)
 
     if transfer_penalty is not None:
         for _, _, data in graph.edges(data=True):
@@ -171,7 +197,12 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
         return {"ok": False, "reason": "No step-free route found avoiding those stations"}
 
     nodes = nodes[1:-1]  # drop START and END
-    minutes = sum(G[a][b]["minutes"] for a, b in zip(nodes, nodes[1:]))
+    too_close = {"ok": False, "reason": "Your start and destination are close enough to walk or roll"}
+    if len(nodes) < 2:
+        return too_close
+    start_walk = graph["START"][nodes[0]]["minutes"]
+    end_walk = graph[nodes[-1]]["END"]["minutes"]
+    minutes = start_walk + end_walk + sum(G[a][b]["minutes"] for a, b in zip(nodes, nodes[1:]))
 
     path, station_lines = [], {}
     for s, line in nodes:
@@ -179,7 +210,7 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
             path.append(s)
         station_lines.setdefault(s, []).append(line)
 
-        # Group the trip into legs: one per line ridden, plus walks between different stops
+    # Group the trip into legs: one per line ridden, plus walks between different stops
     legs, cur = [], None
     for i, (s, line) in enumerate(nodes):
         if cur and cur["line"] == line:
@@ -191,11 +222,20 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
         cur = {"mode": "bus" if line in _bus_routes else "rail", "line": line, "ids": [s]}
         legs.append(cur)
     legs = [l for l in legs if len(l["ids"]) > 1]   # drop lines boarded and left at once
+    if not any(l["mode"] != "walk" for l in legs):
+        return too_close
     for l in legs:
         l["from"], l["to"] = names[l["ids"][0]], names[l["ids"][-1]]
         l["stops"] = len(l["ids"]) - 1
-    
-    
+
+    # Walks from a start point / to an end point given as coordinates
+    if start_walk > 0:
+        legs.insert(0, {"mode": "walk", "line": None, "ids": [path[0]],
+                        "from": "your start", "to": names[path[0]], "stops": 0})
+    if end_walk > 0:
+        legs.append({"mode": "walk", "line": None, "ids": [path[-1]],
+                     "from": names[path[-1]], "to": "your destination", "stops": 0})
+
     # Every station where the rider changes vehicles, including both ends of a walk
     transfer_ids = []
     for a, b in zip(nodes, nodes[1:]):
@@ -213,4 +253,6 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
         "minutes": round(minutes),
         "station_lines": station_lines,
         "legs": legs,
+        "start_coords": None if isinstance(origin, str) else tuple(origin),
+        "end_coords": None if isinstance(dest, str) else tuple(dest),
     }

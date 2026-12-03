@@ -1,12 +1,41 @@
 import re
 from agents import planner as planner_module
-from agents.planner import planner_agent
+from agents.planner import planner_agent, rail_stations
 from agents.checker import checker_agent
 from agents.retriever import search_policies
 from agents.llm import ask_llm
 from agents.logger import log_trip
 
 MIN_POLICY_SCORE = 0.3   # guardrail 2: below this, policy text isn't relevant enough
+
+
+# ---------- Helpers ----------
+
+def place_label(place, digits=5):
+    """A station name stays as is; a (lat, lon) pair becomes readable text."""
+    if isinstance(place, str):
+        return place
+    return f"map point ({float(place[0]):.{digits}f}, {float(place[1]):.{digits}f})"
+
+
+def route_summary(plan):
+    """One readable line per leg, e.g. '109 bus from Harvard to Sullivan Square'."""
+    legs = plan.get("legs")
+    if not legs:
+        return " → ".join(plan["stations"])
+    parts = []
+    for l in legs:
+        if l["mode"] == "walk":
+            parts.append(f"walk or roll from {l['from']} to {l['to']}")
+        else:
+            kind = "bus" if l["mode"] == "bus" else "train"
+            parts.append(f"{l['line']} {kind} from {l['from']} to {l['to']}")
+    return "; then ".join(parts)
+
+
+def _rail_names():
+    G, names, accessible, lines_at = planner_module._cache
+    return {sid: names[sid] for sid in rail_stations(lines_at)}
 
 
 # ---------- Guardrail helpers ----------
@@ -29,8 +58,8 @@ def validate_citations(text, allowed_sources):
 
 
 def stations_in(text):
-    """Guardrail 3 helper: which known station names appear in the text."""
-    names = set(planner_module._cache[1].values())
+    """Guardrail 3 helper: which subway station names appear in the text."""
+    names = set(_rail_names().values())
     return {n for n in names if re.search(rf"\b{re.escape(n)}\b", text)}
 
 
@@ -39,10 +68,10 @@ def fallback_explanation(problems, new_plan):
     lines = ["Accessibility problems on your usual route:"]
     lines += [f"- {p['station']} ({p['role']}): {p['alert']}" for p in problems]
     if new_plan:
-        lines.append(f"\nRecommended step-free route: {' → '.join(new_plan['stations'])} "
+        lines.append(f"\nRecommended step-free route: {route_summary(new_plan)} "
                      f"(~{new_plan['minutes']} min).")
     else:
-        lines.append("\nNo fully step-free train route was found. Please contact MBTA customer "
+        lines.append("\nNo fully step-free route was found. Please contact MBTA customer "
                      "support or check mbta.com/alerts/access before you travel.")
     return "\n".join(lines)
 
@@ -59,19 +88,19 @@ def _ids(conn, names_list):
         return []
     if planner_module._cache is None:
         planner_module._cache = planner_module.build_graph(conn)
-    lookup = {n.lower(): sid for sid, n in planner_module._cache[1].items()}
+    lookup = {n.lower(): sid for sid, n in _rail_names().items()}
     return [lookup[n.lower()] for n in names_list if n.lower() in lookup]
 
 
 # ---------- Replanner ----------
 
-def _replanner(conn, origin_name, dest_name, mbta_key, max_tries=3,
+def _replanner(conn, origin, dest, mbta_key, max_tries=3,
                transfer_penalty=None, avoid_names=None):
     guardrails = []
     start_avoid = _ids(conn, avoid_names)      # stations the rider asked to avoid
 
     # 1. Plan the normal route (respecting the rider's preferences)
-    plan = planner_agent(conn, origin_name, dest_name, avoid=start_avoid,
+    plan = planner_agent(conn, origin, dest, avoid=start_avoid,
                          transfer_penalty=transfer_penalty)
     if not plan["ok"]:
         return {"ok": False, "reason": plan["reason"], "guardrails": guardrails}
@@ -94,7 +123,7 @@ def _replanner(conn, origin_name, dest_name, mbta_key, max_tries=3,
     avoid, new_plan, found = list(start_avoid), None, False
     for _ in range(max_tries):
         avoid += [p["station_id"] for p in check["blocking"]]
-        new_plan = planner_agent(conn, origin_name, dest_name, avoid=avoid,
+        new_plan = planner_agent(conn, origin, dest, avoid=avoid,
                                  transfer_penalty=transfer_penalty)
         if not new_plan["ok"]:
             break
@@ -126,12 +155,12 @@ def _replanner(conn, origin_name, dest_name, mbta_key, max_tries=3,
 
     # 4. Build the prompt (guardrail 4: untrusted text inside tags, treated as data)
     problems_text = "\n".join(f"- {p['station']} ({p['role']}): {p['alert']}" for p in problems)
-    route_text = " → ".join(final_plan["stations"]) if final_plan else "No fully step-free train route found."
+    route_text = route_summary(final_plan) if final_plan else "No fully step-free route found."
     policy_text = "\n\n".join(f"[{p['source']}] {p['chunk']}" for p in policies)
 
     prompt = f"""You are TransitWise, helping an MBTA rider who needs step-free access.
 
-ORIGINAL ROUTE: {" → ".join(plan["stations"])}
+ORIGINAL ROUTE: {route_summary(plan)}
 
 <accessibility_problems>
 {problems_text}
@@ -178,12 +207,14 @@ Instructions:
                             + ", ".join(sorted(extra)) + "). Follow the route shown above.")
 
     return _result(plan, problems, final_plan, explanation, sources, guardrails)
-               
-               
-def replanner_agent(conn, origin_name, dest_name, mbta_key, max_tries=3,
-                       log_source="notebook", transfer_penalty=None, avoid_names=None):
-       """Run the Replanner and log the result to Snowflake."""
-       result = _replanner(conn, origin_name, dest_name, mbta_key, max_tries,
-                           transfer_penalty, avoid_names)
-       log_trip(conn, origin_name, dest_name, result, source=log_source)
-       return result
+
+
+def replanner_agent(conn, origin, dest, mbta_key, max_tries=3,
+                    log_source="notebook", transfer_penalty=None, avoid_names=None):
+    """Run the Replanner and log the result to Snowflake.
+    origin and dest can each be a subway station name or a (lat, lon) pair."""
+    result = _replanner(conn, origin, dest, mbta_key, max_tries,
+                        transfer_penalty, avoid_names)
+        # Round logged coordinates to ~100 m so the log never stores exact home locations
+    log_trip(conn, place_label(origin, 3), place_label(dest, 3), result, source=log_source)
+    return result
