@@ -179,6 +179,23 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
             path.append(s)
         station_lines.setdefault(s, []).append(line)
 
+        # Group the trip into legs: one per line ridden, plus walks between different stops
+    legs, cur = [], None
+    for i, (s, line) in enumerate(nodes):
+        if cur and cur["line"] == line:
+            if cur["ids"][-1] != s:
+                cur["ids"].append(s)
+            continue
+        if cur and nodes[i - 1][0] != s:
+            legs.append({"mode": "walk", "line": None, "ids": [nodes[i - 1][0], s]})
+        cur = {"mode": "bus" if line in _bus_routes else "rail", "line": line, "ids": [s]}
+        legs.append(cur)
+    legs = [l for l in legs if len(l["ids"]) > 1]   # drop lines boarded and left at once
+    for l in legs:
+        l["from"], l["to"] = names[l["ids"][0]], names[l["ids"][-1]]
+        l["stops"] = len(l["ids"]) - 1
+    
+    
     # Every station where the rider changes vehicles, including both ends of a walk
     transfer_ids = []
     for a, b in zip(nodes, nodes[1:]):
@@ -195,4 +212,5 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
         "transfer_ids": transfer_ids,
         "minutes": round(minutes),
         "station_lines": station_lines,
+        "legs": legs,
     }

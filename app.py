@@ -69,11 +69,38 @@ def label(name):
     return name if step_free.get(name) else f"{name} (not step-free)"
 
 
+ICONS = {"rail": "🚇", "bus": "🚌"}
+SILVER = {"741": "SL1", "742": "SL2", "743": "SL3", "746": "SLW", "749": "SL5", "751": "SL4"}
+
+
+def line_label(leg):
+    line = leg["line"]
+    if line in SILVER:
+        return f"Silver Line {SILVER[line]}"
+    if leg["mode"] == "bus":
+        return f"Bus {line}"
+    if line.startswith("Green-"):
+        return f"Green Line {line[-1]} branch"
+    return f"{line} Line"
+
+
 def show_route(plan, heading):
     st.markdown(f"**{heading}** (about {plan['minutes']} min)")
-    st.write(" → ".join(plan["stations"]))
-    if plan["transfers"]:
-        st.caption("Change trains at: " + ", ".join(plan["transfers"]))
+    legs = plan.get("legs")
+    if not legs:  # older plans without legs
+        st.write(" → ".join(plan["stations"]))
+        if plan["transfers"]:
+            st.caption("Change at: " + ", ".join(plan["transfers"]))
+        return
+    for leg in legs:
+        if leg["mode"] == "walk":
+            st.markdown(f"🚶 **Walk or roll** from {leg['from']} to {leg['to']}")
+        else:
+            n = leg["stops"]
+            st.markdown(f"{ICONS[leg['mode']]} **{line_label(leg)}**: {leg['from']} → {leg['to']} "
+                        f"({n} stop{'s' if n != 1 else ''})")
+    with st.expander("All stops"):
+        st.write(" → ".join(plan["stations"]))
 
 
 # ---------- trip input ----------
