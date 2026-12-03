@@ -20,7 +20,9 @@ if APP_PASSWORD and not st.session_state.get("authed"):
     st.stop()
 
 # ---------- secrets check ----------
-missing = [k for k in ("SNOWFLAKE_PASSWORD", "MBTA_KEY", "LLM_API_KEY") if not os.getenv(k)]
+missing = [k for k in ("MBTA_KEY", "LLM_API_KEY") if not os.getenv(k)]
+if not (os.getenv("SNOWFLAKE_PRIVATE_KEY_FILE") or os.getenv("SNOWFLAKE_PASSWORD")):
+    missing.append("SNOWFLAKE_PRIVATE_KEY_FILE or SNOWFLAKE_PASSWORD")
 if missing:
     status.empty()
     st.error("Missing secrets: " + ", ".join(missing))
@@ -92,7 +94,9 @@ if st.button("Plan step-free trip", type="primary", use_container_width=True):
             st.session_state.result = replanner_agent(conn, origin, dest, MBTA_KEY, log_source="app")
             st.session_state.od = (origin, dest)
             st.session_state.pop("trip", None)
-            st.markdown("**Or describe your trip in your own words**")
+
+# ---------- natural-language input ----------
+st.markdown("**Or describe your trip in your own words**")
 nl_text = st.text_input("Trip request", label_visibility="collapsed",
                         placeholder="e.g. I use a wheelchair, Kendall to Back Bay, and I hate changing trains")
 if st.button("Understand and plan", use_container_width=True) and nl_text.strip():
@@ -103,9 +107,10 @@ if st.button("Understand and plan", use_container_width=True) and nl_text.strip(
         with st.spinner("Planning your route and checking live elevator outages..."):
             st.session_state.result = replanner_agent(
                 conn, parsed["origin"], parsed["destination"], MBTA_KEY, log_source="app-nl",
-                transfer_penalty=penalty_for(parsed))
+                transfer_penalty=penalty_for(parsed), avoid_names=parsed["avoid"])
             st.session_state.od = (parsed["origin"], parsed["destination"])
             st.session_state.pop("trip", None)
+        st.rerun()
 
 p = st.session_state.get("parsed")
 if p:
@@ -127,8 +132,8 @@ if r:
         show_route(r["plan"], "Your route")
     else:
         st.error(f"{len(r['problems'])} elevator problem(s) affect your usual route")
-        for p in r["problems"]:
-            st.markdown(f"- **{p['station']}** ({p['role']}): {p['alert']}")
+        for prob in r["problems"]:
+            st.markdown(f"- **{prob['station']}** ({prob['role']}): {prob['alert']}")
         show_route(r["original_plan"], "Usual route")
         if r["new_plan"]:
             st.success("Step-free alternative found")
@@ -168,7 +173,7 @@ if r:
                 st.caption(f"Monitoring {o} → {d}. Checks so far: {len(trip['history'])}")
                 for ev in reversed(trip["history"]):
                     if ev["new_problems"]:
-                        names_ = ", ".join(p["station"] for p in ev["new_problems"])
+                        names_ = ", ".join(pr["station"] for pr in ev["new_problems"])
                         st.error(f"{ev['time']}: new outage at {names_}. Trip replanned.")
                         if ev["replan"] and ev["replan"].get("explanation"):
                             with st.expander("See updated guidance"):
