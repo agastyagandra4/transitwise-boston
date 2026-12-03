@@ -34,7 +34,7 @@ MBTA_KEY = os.getenv("MBTA_KEY")
 status.info("Loading agents…")
 print("app: importing agents", flush=True)
 from agents.db import get_connection
-from agents.planner import build_graph
+from agents.planner import build_graph, rail_stations
 from agents.replanner import replanner_agent
 from agents.monitor import start_trip, check_trip
 from agents.request_parser import parse_request, penalty_for
@@ -53,7 +53,7 @@ def get_conn():
 def get_stations():
     print("app: building graph", flush=True)
     G, names, accessible, lines_at = build_graph(get_conn())
-    step_free = {names[s]: accessible.get(s, False) for s in names}
+    step_free = {names[s]: accessible.get(s, False) for s in rail_stations(lines_at)}
     print("app: graph ready", flush=True)
     return sorted(step_free), step_free
 

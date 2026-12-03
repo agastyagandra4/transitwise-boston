@@ -1,12 +1,20 @@
 import math
+from collections import defaultdict
+
 import networkx as nx
 from agents.db import query_df
 
 _cache = None
+_bus_routes = set()
 
-SPEED_KM_PER_MIN = 0.5   # ~30 km/h average train speed
-DWELL_MIN = 0.5          # time stopped at each station
-TRANSFER_MIN = 5.0       # walking + waiting when changing lines
+INCLUDE_BUS = True        # False = subway only (to reproduce the old evals)
+
+SPEED_KM_PER_MIN = 0.5    # ~30 km/h average train speed
+BUS_KM_PER_MIN = 0.25     # ~15 km/h average bus speed in traffic
+DWELL_MIN = 0.5           # time stopped at each stop
+TRANSFER_MIN = 5.0        # walking + waiting when changing lines
+WALK_KM = 0.2             # max walk between a bus stop and another stop
+WALK_KM_PER_MIN = 0.07    # ~4 km/h, a cautious wheelchair pace
 
 # Red Line data lists both branches as one chain; these consecutive pairs are fake links
 RED_FAKE_LINKS = [{"place-asmnl", "place-nqncy"}, {"place-brntn", "place-shmnl"}]
@@ -20,20 +28,30 @@ def _km(a, b):
     return 6371 * 2 * math.asin(math.sqrt(h))
 
 
-def _ride_minutes(a, b, coords):
+def _ride_minutes(a, b, coords, speed=SPEED_KM_PER_MIN):
     if a in coords and b in coords:
-        return _km(coords[a], coords[b]) / SPEED_KM_PER_MIN + DWELL_MIN
+        return _km(coords[a], coords[b]) / speed + DWELL_MIN
     return 2.0
 
 
+def rail_stations(lines_at):
+    """Stations served by at least one subway or light-rail line (used for dropdowns and lookup)."""
+    return {s for s, lines in lines_at.items() if lines - _bus_routes}
+
+
 def build_graph(conn):
-    stops = query_df(conn, """
-        SELECT rs.ROUTE_ID, rs.STOP_SEQUENCE, rs.STATION_ID, rs.STATION_NAME
+    global _bus_routes
+    types = "(0, 1, 3)" if INCLUDE_BUS else "(0, 1)"
+    stops = query_df(conn, f"""
+        SELECT rs.ROUTE_ID, rs.STOP_SEQUENCE, rs.STATION_ID, rs.STATION_NAME, r.ROUTE_TYPE
         FROM ROUTE_STOPS rs
         JOIN ROUTES r ON r.ROUTE_ID = rs.ROUTE_ID
-        WHERE r.ROUTE_TYPE IN (0, 1)
+        WHERE r.ROUTE_TYPE IN {types}
         ORDER BY rs.ROUTE_ID, rs.STOP_SEQUENCE
     """)
+    stops = stops.drop_duplicates(["ROUTE_ID", "STOP_SEQUENCE"])
+    _bus_routes = set(stops.loc[stops["ROUTE_TYPE"].astype(int) == 3, "ROUTE_ID"])
+
     stations = query_df(conn, "SELECT * FROM STATIONS")
     wc_col = [c for c in stations.columns if c.startswith("WHEELCHAIR")][0]
     accessible = dict(zip(stations["STATION_ID"], stations[wc_col].astype(str) == "1"))
@@ -47,13 +65,14 @@ def build_graph(conn):
     # Ride edges: consecutive stops on the same line
     for route, group in stops.groupby("ROUTE_ID"):
         ids = group["STATION_ID"].tolist()
+        speed = BUS_KM_PER_MIN if route in _bus_routes else SPEED_KM_PER_MIN
         for s in ids:
             lines_at.setdefault(s, set()).add(route)
         for a, b in zip(ids, ids[1:]):
             if route == "Red" and {a, b} in RED_FAKE_LINKS:
                 continue
             G.add_edge((a, route), (b, route), kind="ride",
-                       minutes=_ride_minutes(a, b, coords))
+                       minutes=_ride_minutes(a, b, coords, speed))
 
     # Red Line branches both start at JFK/UMass
     for branch_start in ["place-nqncy", "place-shmnl"]:
@@ -65,17 +84,47 @@ def build_graph(conn):
         lines = sorted(lines)
         for i in range(len(lines)):
             for j in range(i + 1, len(lines)):
-                G.add_edge((s, lines[i]), (s, lines[j]), kind="transfer", minutes=TRANSFER_MIN)
+                G.add_edge((s, lines[i]), (s, lines[j]), kind="transfer",
+                           walk=0.0, minutes=TRANSFER_MIN)
+
+    # Walking edges: a bus stop to any other stop within WALK_KM (counts as a transfer)
+    if _bus_routes:
+        cell = 0.003  # grid cells of ~250-330 m, so only nearby stops are compared
+        grid = defaultdict(list)
+        for s in lines_at:
+            if s in coords:
+                grid[(math.floor(coords[s][0] / cell), math.floor(coords[s][1] / cell))].append(s)
+        for a, a_lines in lines_at.items():
+            if a not in coords or not (a_lines & _bus_routes):
+                continue
+            ci, cj = math.floor(coords[a][0] / cell), math.floor(coords[a][1] / cell)
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    for b in grid.get((ci + di, cj + dj), []):
+                        if b == a:
+                            continue
+                        d = _km(coords[a], coords[b])
+                        if d > WALK_KM:
+                            continue
+                        walk = d / WALK_KM_PER_MIN
+                        for la in a_lines:
+                            for lb in lines_at[b]:
+                                if la != lb and not G.has_edge((a, la), (b, lb)):
+                                    G.add_edge((a, la), (b, lb), kind="transfer",
+                                               walk=walk, minutes=TRANSFER_MIN + walk)
 
     return G, names, accessible, lines_at
 
 
 def _remove_transfers(graph, station, lines_at):
-    lines = sorted(lines_at.get(station, []))
-    for i in range(len(lines)):
-        for j in range(i + 1, len(lines)):
-            if graph.has_edge((station, lines[i]), (station, lines[j])):
-                graph.remove_edge((station, lines[i]), (station, lines[j]))
+    """Remove every transfer or walking edge at this station; rides still pass through."""
+    for line in lines_at.get(station, []):
+        node = (station, line)
+        if node not in graph:
+            continue
+        for nb in list(graph.neighbors(node)):
+            if graph[node][nb].get("kind") == "transfer":
+                graph.remove_edge(node, nb)
 
 
 def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=None):
@@ -84,7 +133,7 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
         _cache = build_graph(conn)
     G, names, accessible, lines_at = _cache
 
-    lookup = {n.lower(): sid for sid, n in names.items()}
+    lookup = {names[sid].lower(): sid for sid in rail_stations(lines_at)}
     origin, dest = lookup.get(origin_name.lower()), lookup.get(dest_name.lower())
     if not origin or not dest:
         return {"ok": False, "reason": "Station name not found"}
@@ -95,12 +144,12 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
 
     graph = G.copy()
 
-    # No transfers at inaccessible stations (trains can still pass through)
+    # No transfers at inaccessible stations or stops (vehicles can still pass through)
     for s in lines_at:
         if not accessible.get(s):
             _remove_transfers(graph, s, lines_at)
 
-    # Issue 1: avoided stations can't be used to transfer, but trains pass through
+    # Avoided stations can't be used to transfer, but vehicles pass through
     for s in (avoid or []):
         if s not in (origin, dest):
             _remove_transfers(graph, s, lines_at)
@@ -114,10 +163,10 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
     if transfer_penalty is not None:
         for _, _, data in graph.edges(data=True):
             if data.get("kind") == "transfer":
-                data["minutes"] = transfer_penalty
+                data["minutes"] = transfer_penalty + data.get("walk", 0)
+
     try:
         nodes = nx.shortest_path(graph, "START", "END", weight="minutes")  # Dijkstra
-        
     except nx.NetworkXNoPath:
         return {"ok": False, "reason": "No step-free route found avoiding those stations"}
 
@@ -130,7 +179,13 @@ def planner_agent(conn, origin_name, dest_name, avoid=None, transfer_penalty=Non
             path.append(s)
         station_lines.setdefault(s, []).append(line)
 
-    transfer_ids = [nodes[i][0] for i in range(1, len(nodes)) if nodes[i][0] == nodes[i - 1][0]]
+    # Every station where the rider changes vehicles, including both ends of a walk
+    transfer_ids = []
+    for a, b in zip(nodes, nodes[1:]):
+        if G[a][b].get("kind") == "transfer":
+            for s in (a[0], b[0]):
+                if s not in transfer_ids:
+                    transfer_ids.append(s)
 
     return {
         "ok": True,
