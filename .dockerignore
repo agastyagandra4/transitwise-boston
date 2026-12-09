@@ -1,0 +1,7 @@
+.env
+*.p8
+.git
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+venv/
